@@ -65,13 +65,51 @@ void* my_malloc(size_t required_size) {
 }
 
 void my_free(void* ptr) {
-    int is_free = 1;
-    memcpy((unsigned char*)ptr - HEADER_SIZE,&is_free, sizeof(int));
+
+    if(ptr == NULL)
+        return;
+    // merge with right block
+    ptr = (unsigned char*) ptr - HEADER_SIZE;
+    BlockHeader current;
+    memcpy(&current, ptr, HEADER_SIZE);
+
+    size_t index = (unsigned char*)ptr - heap;
+    size_t right_header_index = index + BLOCK_OVERHEAD + current.size;
+    
+    size_t new_size = current.size;
+    if(right_header_index < HEAP_SIZE){
+        BlockHeader right;
+        memcpy(&right, heap+right_header_index, HEADER_SIZE);
+        if(right.is_free == 1){
+            new_size = current.size + BLOCK_OVERHEAD + right.size;
+        }
+
+    }
+
+    write_block(index, new_size, 1);
+    current.size = new_size;
+
+
+    // merge to the left
+    if(index > 0){
+
+        Footer left_footer;
+        void* left_footer_ptr = heap + index - FOOTER_SIZE;
+        memcpy(&left_footer, left_footer_ptr, FOOTER_SIZE);
+    
+        BlockHeader left_header;
+        void* left_header_ptr = heap + index - BLOCK_OVERHEAD - left_footer.size;
+        memcpy(&left_header, left_header_ptr, HEADER_SIZE);
+        if(left_header.is_free == 1){
+            size_t new_size = left_footer.size + BLOCK_OVERHEAD + current.size;
+            write_block((unsigned char*)left_header_ptr - heap, new_size, 1);
+        }
+    }
 }
 
 void print_heap(){
     size_t index = 0;
-    printf("Header  offset Payload_Size   Footer     Status\n\n");
+    printf("Header  Payload_Size   Footer     Status\n\n");
     size_t total = 0;
     size_t block_count = 0;
     while(index < HEAP_SIZE){
@@ -82,13 +120,15 @@ void print_heap(){
         ++block_count;
         BlockHeader b;
         memcpy(&b, heap+ index, sizeof(BlockHeader));
-        Footer f;
-        memcpy(&f, heap + index + b.size + HEADER_SIZE, FOOTER_SIZE);
-        assert(f.size == b.size);
+        
         if (b.size==0 || b.size > HEAP_SIZE - index - BLOCK_OVERHEAD) {
             printf("Invalid payload size at offset %zu\n", index);
             return;
         }
+
+        Footer f;
+        memcpy(&f, heap + index + b.size + HEADER_SIZE, FOOTER_SIZE);
+        assert(f.size == b.size);
         const char* status = (b.is_free) ? "Free" : "Allocated";
         printf("%-20zu %-20zu %-20zu %s\n" , index, b.size, index+ HEADER_SIZE + b.size, status);
         index += BLOCK_OVERHEAD + b.size;
@@ -108,4 +148,12 @@ int main() {
 
     my_free(b);
     print_heap();
+    
+    my_free(a);
+    print_heap();
+
+    my_free(c);
+    print_heap();
+
+    return 0;
 }
