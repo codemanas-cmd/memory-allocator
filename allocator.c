@@ -2,13 +2,17 @@
 #include <stddef.h>
 #include <string.h>
 #include <assert.h>
+#include <stdint.h>
 
 #define HEAP_SIZE 1024
-#define HEADER_SIZE sizeof(BlockHeader)
-#define FOOTER_SIZE sizeof(Footer)
+#define HEADER_SIZE ( (sizeof(BlockHeader) + ALIGNMENT - 1 ) / ALIGNMENT * ALIGNMENT)
+#define FOOTER_SIZE ( (sizeof(Footer) + ALIGNMENT - 1 ) / ALIGNMENT * ALIGNMENT )
+
+#define ALIGNMENT _Alignof(max_align_t)
 
 #define BLOCK_OVERHEAD (HEADER_SIZE + FOOTER_SIZE)
 
+_Alignas(max_align_t)
 static unsigned char heap[HEAP_SIZE];
 
 
@@ -21,6 +25,12 @@ typedef struct{
     size_t size;
 } Footer;
 
+size_t align_up(size_t size){
+    if(size > SIZE_MAX - (ALIGNMENT - 1))
+        return 0;
+
+    return (size + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+}
 void write_block(size_t index, size_t size, int is_free){
     // write header
     BlockHeader b;
@@ -38,6 +48,7 @@ void init_heap() {
 
 
 void* my_malloc(size_t required_size) {
+    required_size = align_up(required_size);
     if(required_size == 0)
         return NULL;
     size_t index = 0;
@@ -49,7 +60,7 @@ void* my_malloc(size_t required_size) {
         }
         else {
             // mark block as allocated
-            if(b.size - required_size > BLOCK_OVERHEAD){
+            if(b.size - required_size >= BLOCK_OVERHEAD + ALIGNMENT){
                 
                 // create new block at index + HEADER_SIZE + Required_size
                 write_block(index + BLOCK_OVERHEAD + required_size, b.size - BLOCK_OVERHEAD - required_size, 1);
@@ -95,7 +106,7 @@ void my_free(void* ptr) {
 
         Footer left_footer;
         void* left_footer_ptr = heap + index - FOOTER_SIZE;
-        memcpy(&left_footer, left_footer_ptr, FOOTER_SIZE);
+        memcpy(&left_footer, left_footer_ptr, sizeof(Footer));
     
         BlockHeader left_header;
         void* left_header_ptr = heap + index - BLOCK_OVERHEAD - left_footer.size;
@@ -113,13 +124,17 @@ void print_heap(){
     size_t total = 0;
     size_t block_count = 0;
     while(index < HEAP_SIZE){
-        if (HEAP_SIZE - index <= BLOCK_OVERHEAD) {
+        if (HEAP_SIZE - index < BLOCK_OVERHEAD + ALIGNMENT) {
             printf("Corrupted header at offset %zu\n", index);
+            return;
+        }
+        if(index % 16){
+            printf("Unaligned payload at offset %zu\n", index);
             return;
         }
         ++block_count;
         BlockHeader b;
-        memcpy(&b, heap+ index, sizeof(BlockHeader));
+        memcpy(&b, heap + index, sizeof(BlockHeader));
         
         if (b.size==0 || b.size > HEAP_SIZE - index - BLOCK_OVERHEAD) {
             printf("Invalid payload size at offset %zu\n", index);
@@ -127,7 +142,7 @@ void print_heap(){
         }
 
         Footer f;
-        memcpy(&f, heap + index + b.size + HEADER_SIZE, FOOTER_SIZE);
+        memcpy(&f, heap + index + b.size + HEADER_SIZE, sizeof(Footer));
         assert(f.size == b.size);
         const char* status = (b.is_free) ? "Free" : "Allocated";
         printf("%-20zu %-20zu %-20zu %s\n" , index, b.size, index+ HEADER_SIZE + b.size, status);
@@ -142,18 +157,19 @@ void print_heap(){
 int main() {
     init_heap();
 
-    void* a = my_malloc(100);
-    void* b = my_malloc(200);
-    void* c = my_malloc(50);
+    void* a = my_malloc(1);
+    void* b = my_malloc(17);
+    void* c = my_malloc(100);
 
-    my_free(b);
     print_heap();
-    
+
+    assert(a && b && c);
+
+    assert((uintptr_t)a % ALIGNMENT == 0);
+    assert((uintptr_t)b % ALIGNMENT == 0);
+    assert((uintptr_t)c % ALIGNMENT == 0);
     my_free(a);
-    print_heap();
-
+    my_free(b);
     my_free(c);
     print_heap();
-
-    return 0;
 }
