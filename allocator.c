@@ -19,6 +19,98 @@ static size_t heap_size = 0;
 
 
 
+typedef struct {
+    unsigned char* start;
+    size_t size;
+} Region;
+
+static Region* regions = NULL;
+static size_t region_capacity = 0;
+static size_t region_count = 0;
+
+int init_region_table(size_t capacity){
+    if (capacity == 0 || regions != NULL)
+        return -1;
+    if(capacity > SIZE_MAX / sizeof(Region)){
+        return -1;
+    }
+    void* ptr = mmap(
+        NULL,
+        capacity * sizeof(Region),
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0
+
+    );
+    if(ptr == MAP_FAILED){
+        perror("mmap");
+        return -1;
+    }
+    regions = ptr;
+    region_capacity = capacity;
+    return 0;
+}
+
+int grow_region_table(void){
+    if (regions == NULL)
+        return -1;
+    if(region_capacity > SIZE_MAX / 2)
+        return -1;
+    size_t new_region_capacity= region_capacity * 2;
+    if(new_region_capacity > SIZE_MAX / sizeof(Region))
+        return -1;
+    Region* new_regions = mmap(
+        NULL,
+        new_region_capacity * sizeof(Region),
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0
+
+    );
+    if(new_regions == MAP_FAILED){
+        perror("Allocation to a new region failed.");
+        return -1;
+    }
+    
+
+    // copy the old table to new location
+    memcpy(new_regions, regions, region_capacity * sizeof(Region));
+
+    if(munmap(regions, region_capacity * sizeof(Region)) == -1){
+        perror("Failed to release old region table;");
+
+        if(munmap(new_regions, new_region_capacity * sizeof(Region))==-1){
+            perror("Failed to release new region table");
+        }
+        return -1;
+    }
+
+    regions = new_regions;
+    region_capacity = new_region_capacity;
+
+    return 0;
+
+}
+
+int destroy_region_table(void){
+    if (regions == NULL)
+        return 0;
+
+    if (region_count != 0)
+        return -1;
+    if(munmap(regions, region_capacity * sizeof(Region)) == -1){
+        perror("Failed to release the region table.");
+        return -1;
+    }
+
+    printf("Region table space released\n");
+    regions = NULL;
+    region_capacity = 0;
+    region_count = 0;
+    return 0;
+}
 
 typedef struct {
     int is_free;
@@ -53,7 +145,7 @@ int init_heap(size_t capacity) {
     capacity = align_up(capacity);
 
     if(capacity < BLOCK_OVERHEAD + ALIGNMENT){
-        return;
+        return -1;
     }
     void* ptr = mmap(
         NULL,
@@ -77,7 +169,6 @@ int init_heap(size_t capacity) {
 }
 
 int destroy_heap (){
-    int result = munmap(heap, heap_size);
     if(munmap(heap, heap_size) == -1){
         perror("munmap failed");
         return -1;
@@ -89,11 +180,7 @@ int destroy_heap (){
     return 0;
 }
 
-/* 
-    The regions allocation order could be random
-    100 40 400 40000
 
-*/
 
 void* my_malloc(size_t required_size) {
     required_size = align_up(required_size);
@@ -203,23 +290,102 @@ void print_heap(){
     printf("Total:%-20zu\n\n", total);
 }
 
-int main() {
-    init_heap(4096);
+void test_initialization(void) {
+    assert(init_region_table(4) == 0);
+    assert(regions != NULL);
+    assert(region_capacity == 4);
+    assert(region_count == 0);
 
-    void* a = my_malloc(1);
-    void* b = my_malloc(17);
-    void* c = my_malloc(100);
+    for (size_t i = 0; i < region_capacity; i++) {
+        assert(regions[i].start == NULL);
+        assert(regions[i].size == 0);
+    }
 
-    print_heap();
+    assert(destroy_region_table() == 0);
+}
 
-    assert(a && b && c);
+void test_growth(void) {
+    assert(init_region_table(2) == 0);
 
-    assert((uintptr_t)a % ALIGNMENT == 0);
-    assert((uintptr_t)b % ALIGNMENT == 0);
-    assert((uintptr_t)c % ALIGNMENT == 0);
-    my_free(a);
-    my_free(b);
-    my_free(c);
-    print_heap();
-    destroy_heap();
+    regions[0].size = 4096;
+    regions[1].size = 8192;
+
+    assert(grow_region_table() == 0);
+    assert(region_capacity == 4);
+
+    // Existing entries must be preserved
+    assert(regions[0].size == 4096);
+    assert(regions[1].size == 8192);
+
+    // Newly available entries must be empty
+    assert(regions[2].start == NULL);
+    assert(regions[2].size == 0);
+    assert(regions[3].start == NULL);
+    assert(regions[3].size == 0);
+
+    assert(destroy_region_table() == 0);
+}
+
+void test_multiple_growths(void) {
+    assert(init_region_table(1) == 0);
+
+    regions[0].size = 4096;
+
+    for (int i = 0; i < 10; i++) {
+        size_t old_capacity = region_capacity;
+
+        assert(grow_region_table() == 0);
+        assert(region_capacity == old_capacity * 2);
+        assert(regions[0].size == 4096);
+    }
+
+    assert(region_capacity == 1024);
+    assert(destroy_region_table() == 0);
+}
+
+void test_invalid_operations(void) {
+    assert(init_region_table(0) == -1);
+    assert(init_region_table(SIZE_MAX) == -1);
+    assert(grow_region_table() == -1);
+
+    assert(init_region_table(4) == 0);
+
+    // Repeated initialization
+    assert(init_region_table(8) == -1);
+    assert(region_capacity == 4);
+
+    // Cannot destroy table with active regions
+    region_count = 1;
+    assert(destroy_region_table() == -1);
+
+    region_count = 0;
+    assert(destroy_region_table() == 0);
+
+    // Repeated destruction
+    assert(destroy_region_table() == 0);
+}
+
+void test_state_reset(void) {
+    assert(init_region_table(16) == 0);
+    assert(destroy_region_table() == 0);
+
+    assert(regions == NULL);
+    assert(region_capacity == 0);
+    assert(region_count == 0);
+
+    assert(init_region_table(32) == 0);
+    assert(region_capacity == 32);
+    assert(destroy_region_table() == 0);
+}
+
+int main(void) {
+    test_initialization();
+    test_growth();
+    test_multiple_growths();
+    test_invalid_operations();
+    test_state_reset();
+
+    printf("\nAll tests passed!\n");
+
+    return 0;
 }
