@@ -77,7 +77,6 @@ int init_heap(size_t capacity) {
 }
 
 int destroy_heap (){
-    int result = munmap(heap, heap_size);
     if(munmap(heap, heap_size) == -1){
         perror("munmap failed");
         return -1;
