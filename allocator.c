@@ -7,9 +7,15 @@
 #include <unistd.h>
 #include <errno.h>
 
+#define ALIGNMENT _Alignof(max_align_t)
+
+#define BLOCK_OVERHEAD (HEADER_SIZE + FOOTER_SIZE)
+
 #define HEADER_SIZE ( (sizeof(BlockHeader) + ALIGNMENT - 1 ) / ALIGNMENT * ALIGNMENT)
 #define FOOTER_SIZE ( (sizeof(Footer) + ALIGNMENT - 1 ) / ALIGNMENT * ALIGNMENT )
 long page_size;
+
+
 
 typedef enum {
     ALLOC_OK = 0,
@@ -95,12 +101,6 @@ const char* alloc_strerror(AllocError error) {
     }
 }
 
-#define ALIGNMENT _Alignof(max_align_t)
-
-#define BLOCK_OVERHEAD (HEADER_SIZE + FOOTER_SIZE)
-
-static unsigned char* heap = NULL;
-static size_t heap_size = 0;
 
 
 
@@ -333,157 +333,143 @@ AllocError release_region(size_t region_index) {
     return ALLOC_OK;
 }
 
-int init_heap(size_t capacity) {
-    if(heap != NULL){
-        return -1;
+void* find_chunk(size_t region_index, size_t required_size){
+    Region* r = &regions[region_index];
+    if(r -> start == NULL){
+        return NULL;
     }
-    capacity = align_up(capacity);
+    unsigned char* start = r -> start;
+    size_t offset = 0;
+    while(offset < r -> size){
+        BlockHeader b;
+        memcpy(&b, &start[offset], sizeof(BlockHeader));
+        size_t payload_size = b.size;
+        if(b.is_free == 0 || payload_size < required_size){
+            offset+=BLOCK_OVERHEAD + payload_size;
+            continue;
+        }
 
-    if(capacity < BLOCK_OVERHEAD + ALIGNMENT){
-        return -1;
+        // we can split
+        
+        size_t rem_size = payload_size - required_size;
+        if(rem_size >= BLOCK_OVERHEAD + ALIGNMENT){
+            // we can split
+            write_block(region_index, offset, required_size, 0);
+            write_block(region_index, offset+BLOCK_OVERHEAD+required_size, payload_size - required_size - BLOCK_OVERHEAD, 1);
+
+        }
+        else{
+            // allocate whole block
+            write_block(region_index, offset, payload_size, 0);
+        }
+        return &start[offset+HEADER_SIZE];
+            
     }
-    void* ptr = mmap(
-        NULL,
-        capacity,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0
-    );
-
-    if(ptr == MAP_FAILED){
-        perror("mmap");
-        return -1;
-    }
-    heap = ptr;
-    heap_size = capacity;
-    printf("Starting virtual address of heap: %p\n", heap);
-
-    write_block(1, 0, heap_size - BLOCK_OVERHEAD, 1);
-    return 0;
+    return NULL;
 }
-
-int destroy_heap (){
-    if(munmap(heap, heap_size) == -1){
-        perror("munmap failed");
-        return -1;
-    }
-
-    printf("Heap space released, address: %p\n", heap);
-    heap = NULL;
-    heap_size = 0;
-    return 0;
-}
-
-
 
 void* my_malloc(size_t required_size) {
     required_size = align_up(required_size);
     if(required_size == 0)
         return NULL;
-    size_t index = 0;
-    while(index < heap_size){
-        BlockHeader b;
-        memcpy(&b, heap+index, sizeof(BlockHeader));
-        if(b.is_free == 0 || b.size < required_size){
-            index+= BLOCK_OVERHEAD + b.size;
-        }
-        else {
-            // mark block as allocated
-            if(b.size - required_size >= BLOCK_OVERHEAD + ALIGNMENT){
-                
-                // create new block at index + HEADER_SIZE + Required_size
-                write_block(1,index + BLOCK_OVERHEAD + required_size, b.size - BLOCK_OVERHEAD - required_size, 1);
-                write_block(1,index, required_size, 0);
-                
-            }
-            else write_block(1,index, b.size, 0);
-            return heap + index + HEADER_SIZE;
-        }
-    }
-    return NULL;
 
-}
-
-void my_free(void* ptr) {
-
-    if(ptr == NULL)
-        return;
-    // merge with right block
-    ptr = (unsigned char*) ptr - HEADER_SIZE;
-    BlockHeader current;
-    memcpy(&current, ptr, sizeof(BlockHeader));
-
-    size_t index = (unsigned char*)ptr - heap;
-    size_t right_header_index = index + BLOCK_OVERHEAD + current.size;
-    
-    size_t new_size = current.size;
-    if(right_header_index < heap_size){
-        BlockHeader right;
-        memcpy(&right, heap+right_header_index, sizeof(BlockHeader));
-        if(right.is_free == 1){
-            new_size = current.size + BLOCK_OVERHEAD + right.size;
-        }
-
-    }
-
-    write_block(1,index, new_size, 1);
-    current.size = new_size;
-
-
-    // merge to the left
-    if(index > 0){
-
-        Footer left_footer;
-        void* left_footer_ptr = heap + index - FOOTER_SIZE;
-        memcpy(&left_footer, left_footer_ptr, sizeof(Footer));
-    
-        BlockHeader left_header;
-        void* left_header_ptr = heap + index - BLOCK_OVERHEAD - left_footer.size;
-        memcpy(&left_header, left_header_ptr, sizeof(BlockHeader));
-        if(left_header.is_free == 1){
-            size_t new_size = left_footer.size + BLOCK_OVERHEAD + current.size;
-            write_block(1,(unsigned char*)left_header_ptr - heap, new_size, 1);
-        }
-    }
-}
-
-void print_heap(){
-    size_t index = 0;
-    printf("Header  Payload_Size   Footer     Status\n\n");
-    size_t total = 0;
-    size_t block_count = 0;
-    while(index < heap_size){
-        if (heap_size - index < BLOCK_OVERHEAD + ALIGNMENT) {
-            printf("Corrupted header at offset %zu\n", index);
-            return;
-        }
-        if(index % ALIGNMENT != 0){
-            printf("Unaligned payload at offset %zu\n", index);
-            return;
-        }
-        ++block_count;
-        BlockHeader b;
-        memcpy(&b, heap + index, sizeof(BlockHeader));
-        
-        if (b.size==0 || b.size > heap_size - index - BLOCK_OVERHEAD) {
-            printf("Invalid payload size at offset %zu\n", index);
-            return;
-        }
-
-        Footer f;
-        memcpy(&f, heap + index + b.size + HEADER_SIZE, sizeof(Footer));
-        assert(f.size == b.size);
-        assert(b.size % ALIGNMENT == 0);
-        const char* status = (b.is_free) ? "Free" : "Allocated";
-        printf("%-20zu %-20zu %-20zu %s\n" , index, b.size, index+ HEADER_SIZE + b.size, status);
-        index += BLOCK_OVERHEAD + b.size;
-        total+=b.size;
+    for(size_t index = 0; index < region_capacity; ++index){
+        void* ptr = find_chunk(index, required_size);
+        if(ptr != NULL)
+            return ptr;
         
     }
-    assert(total + block_count * BLOCK_OVERHEAD == heap_size);
-    printf("Total:%-20zu\n\n", total);
+
+    // we need to create a new region
+    size_t region_index;
+    AllocError err = create_region(required_size, &region_index);
+    if(err != ALLOC_OK){
+        fprintf(stderr, "Create region: %s\n", alloc_strerror(err));
+        return NULL;
+    }
+
+    return find_chunk(region_index, required_size);
 }
+
+// void my_free(void* ptr) {
+
+//     if(ptr == NULL)
+//         return;
+//     // merge with right block
+//     ptr = (unsigned char*) ptr - HEADER_SIZE;
+//     BlockHeader current;
+//     memcpy(&current, ptr, sizeof(BlockHeader));
+
+//     size_t index = (unsigned char*)ptr - heap;
+//     size_t right_header_index = index + BLOCK_OVERHEAD + current.size;
+    
+//     size_t new_size = current.size;
+//     if(right_header_index < heap_size){
+//         BlockHeader right;
+//         memcpy(&right, heap+right_header_index, sizeof(BlockHeader));
+//         if(right.is_free == 1){
+//             new_size = current.size + BLOCK_OVERHEAD + right.size;
+//         }
+
+//     }
+
+//     write_block(1,index, new_size, 1);
+//     current.size = new_size;
+
+
+//     // merge to the left
+//     if(index > 0){
+
+//         Footer left_footer;
+//         void* left_footer_ptr = heap + index - FOOTER_SIZE;
+//         memcpy(&left_footer, left_footer_ptr, sizeof(Footer));
+    
+//         BlockHeader left_header;
+//         void* left_header_ptr = heap + index - BLOCK_OVERHEAD - left_footer.size;
+//         memcpy(&left_header, left_header_ptr, sizeof(BlockHeader));
+//         if(left_header.is_free == 1){
+//             size_t new_size = left_footer.size + BLOCK_OVERHEAD + current.size;
+//             write_block(1,(unsigned char*)left_header_ptr - heap, new_size, 1);
+//         }
+//     }
+// }
+
+// void print_heap(){
+//     size_t index = 0;
+//     printf("Header  Payload_Size   Footer     Status\n\n");
+//     size_t total = 0;
+//     size_t block_count = 0;
+//     while(index < heap_size){
+//         if (heap_size - index < BLOCK_OVERHEAD + ALIGNMENT) {
+//             printf("Corrupted header at offset %zu\n", index);
+//             return;
+//         }
+//         if(index % ALIGNMENT != 0){
+//             printf("Unaligned payload at offset %zu\n", index);
+//             return;
+//         }
+//         ++block_count;
+//         BlockHeader b;
+//         memcpy(&b, heap + index, sizeof(BlockHeader));
+        
+//         if (b.size==0 || b.size > heap_size - index - BLOCK_OVERHEAD) {
+//             printf("Invalid payload size at offset %zu\n", index);
+//             return;
+//         }
+
+//         Footer f;
+//         memcpy(&f, heap + index + b.size + HEADER_SIZE, sizeof(Footer));
+//         assert(f.size == b.size);
+//         assert(b.size % ALIGNMENT == 0);
+//         const char* status = (b.is_free) ? "Free" : "Allocated";
+//         printf("%-20zu %-20zu %-20zu %s\n" , index, b.size, index+ HEADER_SIZE + b.size, status);
+//         index += BLOCK_OVERHEAD + b.size;
+//         total+=b.size;
+        
+//     }
+//     assert(total + block_count * BLOCK_OVERHEAD == heap_size);
+//     printf("Total:%-20zu\n\n", total);
+// }
 
 void test_initialization(void) {
     assert(init_region_table(4) == 0);
@@ -603,10 +589,50 @@ void test_create_and_destroy_region(){
     // create another region
     assert(create_region(10000, &index)==0);
     assert(index == 0);
+    
+}
+void test_multi_region_allocation(void) {
+    AllocError err = init_region_table(2);
+    printf("%s\n", alloc_strerror(err));
+    assert(err == 0);
+
+    void* a = my_malloc(3000);
+    assert(a != NULL);
+    assert(region_count == 1);
+
+    void* b = my_malloc(500);
+    assert(b != NULL);
+    assert(region_count == 1);
+
+    void* c = my_malloc(2000);
+    assert(c != NULL);
+    assert(region_count == 2);
+
+    void* d = my_malloc(10000);
+    assert(d != NULL);
+    assert(region_count == 3);
+    assert(region_capacity == 4);
+
+    assert((uintptr_t)a % ALIGNMENT == 0);
+    assert((uintptr_t)b % ALIGNMENT == 0);
+    assert((uintptr_t)c % ALIGNMENT == 0);
+    assert((uintptr_t)d % ALIGNMENT == 0);
+
+    // Verify payloads remain writable after table expansion
+    memset(a, 1, 3000);
+    memset(b, 2, 500);
+    memset(c, 3, 2000);
+    memset(d, 4, 10000);
+
+    assert(my_malloc(0) == NULL);
+    assert(my_malloc(SIZE_MAX) == NULL);
+
+    printf("Multi-region allocation tests passed!\n");
 }
 int main(void) {
     page_size = sysconf(_SC_PAGESIZE);
-    test_create_and_destroy_region();
+    // test_create_and_destroy_region();
+    test_multi_region_allocation();
     printf("Page size: %zu\n", page_size);
     // test_initialization();
     // test_growth();
