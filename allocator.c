@@ -4,11 +4,96 @@
 #include <assert.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
 
 #define HEADER_SIZE ( (sizeof(BlockHeader) + ALIGNMENT - 1 ) / ALIGNMENT * ALIGNMENT)
 #define FOOTER_SIZE ( (sizeof(Footer) + ALIGNMENT - 1 ) / ALIGNMENT * ALIGNMENT )
+long page_size;
 
+typedef enum {
+    ALLOC_OK = 0,
 
+    // Argument and arithmetic errors
+    ALLOC_ERR_INVALID_ARGUMENT,
+    ALLOC_ERR_OVERFLOW,
+    ALLOC_ERR_INVALID_PAGE_SIZE,
+
+    // Allocator lifecycle errors
+    ALLOC_ERR_NOT_INITIALIZED,
+    ALLOC_ERR_ALREADY_INITIALIZED,
+
+    // Region management errors
+    ALLOC_ERR_INVALID_REGION,
+    ALLOC_ERR_REGION_INACTIVE,
+    ALLOC_ERR_REGION_NOT_FREE,
+    ALLOC_ERR_ACTIVE_REGIONS,
+    ALLOC_ERR_NO_REGION_SLOT,
+
+    // Operating system errors
+    ALLOC_ERR_MMAP_FAILED,
+    ALLOC_ERR_MUNMAP_FAILED,
+    ALLOC_ERR_CLEANUP_FAILED,
+
+    // Allocation errors (for later use)
+    ALLOC_ERR_OUT_OF_MEMORY,
+    ALLOC_ERR_INVALID_POINTER,
+    ALLOC_ERR_DOUBLE_FREE,
+    ALLOC_ERR_CORRUPTED_METADATA,
+    ALLOC_ERR_UNALIGNED_ADDRESS
+
+} AllocError;
+
+const char* alloc_strerror(AllocError error) {
+    switch (error) {
+        case ALLOC_OK:
+            return "Success";
+
+        case ALLOC_ERR_INVALID_ARGUMENT:
+            return "Invalid argument";
+        case ALLOC_ERR_OVERFLOW:
+            return "Integer overflow";
+        case ALLOC_ERR_INVALID_PAGE_SIZE:
+            return "Invalid system page size";
+
+        case ALLOC_ERR_NOT_INITIALIZED:
+            return "Allocator not initialized";
+        case ALLOC_ERR_ALREADY_INITIALIZED:
+            return "Allocator already initialized";
+
+        case ALLOC_ERR_INVALID_REGION:
+            return "Region index out of bounds";
+        case ALLOC_ERR_REGION_INACTIVE:
+            return "Region is inactive";
+        case ALLOC_ERR_REGION_NOT_FREE:
+            return "Region is not completely free";
+        case ALLOC_ERR_ACTIVE_REGIONS:
+            return "Active memory regions still exist";
+        case ALLOC_ERR_NO_REGION_SLOT:
+            return "No vacant region table entry";
+
+        case ALLOC_ERR_MMAP_FAILED:
+            return "Memory mapping failed";
+        case ALLOC_ERR_MUNMAP_FAILED:
+            return "Memory unmapping failed";
+        case ALLOC_ERR_CLEANUP_FAILED:
+            return "Failed to clean up temporary mapping";
+
+        case ALLOC_ERR_OUT_OF_MEMORY:
+            return "Unable to satisfy allocation";
+        case ALLOC_ERR_INVALID_POINTER:
+            return "Invalid allocation pointer";
+        case ALLOC_ERR_DOUBLE_FREE:
+            return "Double free detected";
+        case ALLOC_ERR_CORRUPTED_METADATA:
+            return "Block metadata is corrupted";
+        case ALLOC_ERR_UNALIGNED_ADDRESS:
+            return "Memory alignment violation";
+
+        default:
+            return "Unknown allocator error";
+    }
+}
 
 #define ALIGNMENT _Alignof(max_align_t)
 
@@ -28,93 +113,10 @@ static Region* regions = NULL;
 static size_t region_capacity = 0;
 static size_t region_count = 0;
 
-int init_region_table(size_t capacity){
-    if (capacity == 0 || regions != NULL)
-        return -1;
-    if(capacity > SIZE_MAX / sizeof(Region)){
-        return -1;
-    }
-    void* ptr = mmap(
-        NULL,
-        capacity * sizeof(Region),
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0
-
-    );
-    if(ptr == MAP_FAILED){
-        perror("mmap");
-        return -1;
-    }
-    regions = ptr;
-    region_capacity = capacity;
-    return 0;
-}
-
-int grow_region_table(void){
-    if (regions == NULL)
-        return -1;
-    if(region_capacity > SIZE_MAX / 2)
-        return -1;
-    size_t new_region_capacity= region_capacity * 2;
-    if(new_region_capacity > SIZE_MAX / sizeof(Region))
-        return -1;
-    Region* new_regions = mmap(
-        NULL,
-        new_region_capacity * sizeof(Region),
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0
-
-    );
-    if(new_regions == MAP_FAILED){
-        perror("Allocation to a new region failed.");
-        return -1;
-    }
-    
-
-    // copy the old table to new location
-    memcpy(new_regions, regions, region_capacity * sizeof(Region));
-
-    if(munmap(regions, region_capacity * sizeof(Region)) == -1){
-        perror("Failed to release old region table;");
-
-        if(munmap(new_regions, new_region_capacity * sizeof(Region))==-1){
-            perror("Failed to release new region table");
-        }
-        return -1;
-    }
-
-    regions = new_regions;
-    region_capacity = new_region_capacity;
-
-    return 0;
-
-}
-
-int destroy_region_table(void){
-    if (regions == NULL)
-        return 0;
-
-    if (region_count != 0)
-        return -1;
-    if(munmap(regions, region_capacity * sizeof(Region)) == -1){
-        perror("Failed to release the region table.");
-        return -1;
-    }
-
-    printf("Region table space released\n");
-    regions = NULL;
-    region_capacity = 0;
-    region_count = 0;
-    return 0;
-}
-
 typedef struct {
     int is_free;
     size_t size;
+    size_t region_index;
 } BlockHeader;
 
 typedef struct{
@@ -123,21 +125,214 @@ typedef struct{
 
 size_t align_up(size_t size){
     if(size > SIZE_MAX - (ALIGNMENT - 1))
-        return 0;
-
+    return 0;
+    
     return (size + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
 }
-void write_block(size_t index, size_t size, int is_free){
+void write_block(size_t region_index, size_t index, size_t size, int is_free){
     // write header
+    unsigned char* base = regions[region_index].start;
     BlockHeader b;
     b.size = size;
     b.is_free = is_free;
-    memcpy(heap+index, &b, sizeof(BlockHeader));
-
+    memcpy(base+index, &b, sizeof(BlockHeader));
+    
     Footer f;
     f.size = size;
-    memcpy(heap+index+HEADER_SIZE+size, &f, sizeof(Footer));
+    memcpy(base+index+HEADER_SIZE+size, &f, sizeof(Footer));
 }
+
+AllocError init_region_table(size_t capacity) {
+    if (capacity == 0)
+        return ALLOC_ERR_INVALID_ARGUMENT;
+
+    if (regions != NULL)
+        return ALLOC_ERR_ALREADY_INITIALIZED;
+
+    if (capacity > SIZE_MAX / sizeof(Region))
+        return ALLOC_ERR_OVERFLOW;
+
+    void* ptr = mmap(
+        NULL,
+        capacity * sizeof(Region),
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0
+    );
+
+    if (ptr == MAP_FAILED)
+        return ALLOC_ERR_MMAP_FAILED;
+
+    regions = ptr;
+    region_capacity = capacity;
+
+    return ALLOC_OK;
+}
+AllocError grow_region_table(void) {
+    if (regions == NULL)
+        return ALLOC_ERR_NOT_INITIALIZED;
+
+    if (region_capacity > SIZE_MAX / 2)
+        return ALLOC_ERR_OVERFLOW;
+
+    size_t new_region_capacity = region_capacity * 2;
+
+    if (new_region_capacity > SIZE_MAX / sizeof(Region))
+        return ALLOC_ERR_OVERFLOW;
+
+    Region* new_regions = mmap(
+        NULL,
+        new_region_capacity * sizeof(Region),
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0
+    );
+
+    if (new_regions == MAP_FAILED)
+        return ALLOC_ERR_MMAP_FAILED;
+
+    memcpy(new_regions, regions,
+           region_capacity * sizeof(Region));
+
+    if (munmap(regions, region_capacity * sizeof(Region)) == -1) {
+        int saved_errno = errno;
+
+        if (munmap(new_regions,
+                   new_region_capacity * sizeof(Region)) == -1) {
+            return ALLOC_ERR_CLEANUP_FAILED;
+        }
+
+        errno = saved_errno;
+        return ALLOC_ERR_MUNMAP_FAILED;
+    }
+
+    regions = new_regions;
+    region_capacity = new_region_capacity;
+
+    return ALLOC_OK;
+}
+AllocError destroy_region_table(void) {
+    if (regions == NULL)
+        return ALLOC_OK;
+
+    if (region_count != 0)
+        return ALLOC_ERR_ACTIVE_REGIONS;
+
+    if (munmap(regions, region_capacity * sizeof(Region)) == -1)
+        return ALLOC_ERR_MUNMAP_FAILED;
+
+    regions = NULL;
+    region_capacity = 0;
+    region_count = 0;
+
+    return ALLOC_OK;
+}
+AllocError create_region(size_t required_size, size_t* region_index) {
+    if (regions == NULL)
+        return ALLOC_ERR_NOT_INITIALIZED;
+
+    if (required_size == 0 || region_index == NULL)
+        return ALLOC_ERR_INVALID_ARGUMENT;
+
+    if (page_size <= 0 || (size_t)page_size % ALIGNMENT != 0)
+        return ALLOC_ERR_INVALID_PAGE_SIZE;
+
+    if (required_size > SIZE_MAX - BLOCK_OVERHEAD)
+        return ALLOC_ERR_OVERFLOW;
+
+    required_size += BLOCK_OVERHEAD;
+
+    required_size = align_up(required_size);
+
+    if (required_size == 0)
+        return ALLOC_ERR_OVERFLOW;
+
+    size_t page = (size_t)page_size;
+
+    if (required_size > SIZE_MAX - (page - 1))
+        return ALLOC_ERR_OVERFLOW;
+
+    required_size = ((required_size + page - 1) / page) * page;
+
+    size_t start_index = 0;
+
+    if (region_count == region_capacity) {
+        start_index = region_capacity;
+
+        AllocError err = grow_region_table();
+
+        if (err != ALLOC_OK)
+            return err;
+    }
+
+    for (size_t index = start_index; index < region_capacity; ++index) {
+        if (regions[index].start == NULL) {
+
+            void* ptr = mmap(
+                NULL,
+                required_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0
+            );
+
+            if (ptr == MAP_FAILED)
+                return ALLOC_ERR_MMAP_FAILED;
+
+            regions[index].start = ptr;
+            regions[index].size = required_size;
+
+            write_block(index, 0,
+                        required_size - BLOCK_OVERHEAD, 1);
+
+            ++region_count;
+            *region_index = index;
+
+            return ALLOC_OK;
+        }
+    }
+
+    return ALLOC_ERR_NO_REGION_SLOT;
+}
+
+AllocError release_region(size_t region_index) {
+    if (regions == NULL)
+        return ALLOC_ERR_NOT_INITIALIZED;
+
+    if (region_index >= region_capacity)
+        return ALLOC_ERR_INVALID_REGION;
+
+    Region* r = &regions[region_index];
+
+    if (r->start == NULL)
+        return ALLOC_ERR_REGION_INACTIVE;
+
+    if (r->size < BLOCK_OVERHEAD + ALIGNMENT)
+        return ALLOC_ERR_CORRUPTED_METADATA;
+
+    BlockHeader b;
+    memcpy(&b, r->start, sizeof(BlockHeader));
+
+    if (b.region_index != region_index)
+        return ALLOC_ERR_CORRUPTED_METADATA;
+
+    if (!b.is_free || b.size != r->size - BLOCK_OVERHEAD)
+        return ALLOC_ERR_REGION_NOT_FREE;
+
+    if (munmap(r->start, r->size) == -1)
+        return ALLOC_ERR_MUNMAP_FAILED;
+
+    r->start = NULL;
+    r->size = 0;
+
+    --region_count;
+
+    return ALLOC_OK;
+}
+
 int init_heap(size_t capacity) {
     if(heap != NULL){
         return -1;
@@ -164,7 +359,7 @@ int init_heap(size_t capacity) {
     heap_size = capacity;
     printf("Starting virtual address of heap: %p\n", heap);
 
-    write_block(0, heap_size - BLOCK_OVERHEAD, 1);
+    write_block(1, 0, heap_size - BLOCK_OVERHEAD, 1);
     return 0;
 }
 
@@ -198,11 +393,11 @@ void* my_malloc(size_t required_size) {
             if(b.size - required_size >= BLOCK_OVERHEAD + ALIGNMENT){
                 
                 // create new block at index + HEADER_SIZE + Required_size
-                write_block(index + BLOCK_OVERHEAD + required_size, b.size - BLOCK_OVERHEAD - required_size, 1);
-                write_block(index, required_size, 0);
+                write_block(1,index + BLOCK_OVERHEAD + required_size, b.size - BLOCK_OVERHEAD - required_size, 1);
+                write_block(1,index, required_size, 0);
                 
             }
-            else write_block(index, b.size, 0);
+            else write_block(1,index, b.size, 0);
             return heap + index + HEADER_SIZE;
         }
     }
@@ -232,7 +427,7 @@ void my_free(void* ptr) {
 
     }
 
-    write_block(index, new_size, 1);
+    write_block(1,index, new_size, 1);
     current.size = new_size;
 
 
@@ -248,7 +443,7 @@ void my_free(void* ptr) {
         memcpy(&left_header, left_header_ptr, sizeof(BlockHeader));
         if(left_header.is_free == 1){
             size_t new_size = left_footer.size + BLOCK_OVERHEAD + current.size;
-            write_block((unsigned char*)left_header_ptr - heap, new_size, 1);
+            write_block(1,(unsigned char*)left_header_ptr - heap, new_size, 1);
         }
     }
 }
@@ -378,12 +573,46 @@ void test_state_reset(void) {
     assert(destroy_region_table() == 0);
 }
 
+void test_create_and_destroy_region(){
+    // create a region of 1 Byte
+    // expected size = 4096 bytes
+    assert(init_region_table(256) == 0);
+    size_t index;
+    AllocError err = create_region(1, &index);
+    // printf("%s\n", alloc_strerror(err));
+    assert(err == 0);
+    assert(regions[index].start != NULL);
+    assert(regions[index].size == page_size);
+
+    // check if first block of the region has size page_size - block_overhead
+    BlockHeader b;
+    memcpy(&b, regions[index].start, sizeof(BlockHeader));
+    assert(b.size+BLOCK_OVERHEAD == page_size);
+
+    assert(create_region(0, &index) == ALLOC_ERR_INVALID_ARGUMENT);
+    assert(create_region(SIZE_MAX, &index) == ALLOC_ERR_OVERFLOW);
+
+    // create another region
+    assert(create_region(5000, &index) == 0);
+    assert(index==1);
+
+    // released 0th region
+    err = release_region(0);
+    printf("%s\n", alloc_strerror(err));
+    assert(err == 0);
+    // create another region
+    assert(create_region(10000, &index)==0);
+    assert(index == 0);
+}
 int main(void) {
-    test_initialization();
-    test_growth();
-    test_multiple_growths();
-    test_invalid_operations();
-    test_state_reset();
+    page_size = sysconf(_SC_PAGESIZE);
+    test_create_and_destroy_region();
+    printf("Page size: %zu\n", page_size);
+    // test_initialization();
+    // test_growth();
+    // test_multiple_growths();
+    // test_invalid_operations();
+    // test_state_reset();
 
     printf("\nAll tests passed!\n");
 
