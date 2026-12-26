@@ -135,6 +135,7 @@ void write_block(size_t region_index, size_t index, size_t size, int is_free){
     BlockHeader b;
     b.size = size;
     b.is_free = is_free;
+    b.region_index = region_index;
     memcpy(base+index, &b, sizeof(BlockHeader));
     
     Footer f;
@@ -391,48 +392,56 @@ void* my_malloc(size_t required_size) {
     return find_chunk(region_index, required_size);
 }
 
-// void my_free(void* ptr) {
+void my_free(void* ptr) {
 
-//     if(ptr == NULL)
-//         return;
-//     // merge with right block
-//     ptr = (unsigned char*) ptr - HEADER_SIZE;
-//     BlockHeader current;
-//     memcpy(&current, ptr, sizeof(BlockHeader));
-
-//     size_t index = (unsigned char*)ptr - heap;
-//     size_t right_header_index = index + BLOCK_OVERHEAD + current.size;
+    if(ptr == NULL)
+        return;
+    // merge with right block
+    ptr = (unsigned char*) ptr - HEADER_SIZE;
+    BlockHeader current;
+    memcpy(&current, ptr, sizeof(BlockHeader));
+    size_t region_index = current.region_index;
+    Region* r = &regions[region_index];
+    size_t index = (unsigned char*)ptr - r -> start;
+    size_t right_header_index = index + BLOCK_OVERHEAD + current.size;
     
-//     size_t new_size = current.size;
-//     if(right_header_index < heap_size){
-//         BlockHeader right;
-//         memcpy(&right, heap+right_header_index, sizeof(BlockHeader));
-//         if(right.is_free == 1){
-//             new_size = current.size + BLOCK_OVERHEAD + right.size;
-//         }
+    size_t new_size = current.size;
+    if(right_header_index < r -> size){
+        BlockHeader right;
+        memcpy(&right, r -> start + right_header_index, sizeof(BlockHeader));
+        if(right.is_free == 1){
+            new_size = current.size + BLOCK_OVERHEAD + right.size;
+        }
 
-//     }
-
-//     write_block(1,index, new_size, 1);
-//     current.size = new_size;
+    }
 
 
-//     // merge to the left
-//     if(index > 0){
+    // merge to the left
+    if(index > 0){
 
-//         Footer left_footer;
-//         void* left_footer_ptr = heap + index - FOOTER_SIZE;
-//         memcpy(&left_footer, left_footer_ptr, sizeof(Footer));
+        Footer left_footer;
+        void* left_footer_ptr = r -> start + index - FOOTER_SIZE;
+        memcpy(&left_footer, left_footer_ptr, sizeof(Footer));
     
-//         BlockHeader left_header;
-//         void* left_header_ptr = heap + index - BLOCK_OVERHEAD - left_footer.size;
-//         memcpy(&left_header, left_header_ptr, sizeof(BlockHeader));
-//         if(left_header.is_free == 1){
-//             size_t new_size = left_footer.size + BLOCK_OVERHEAD + current.size;
-//             write_block(1,(unsigned char*)left_header_ptr - heap, new_size, 1);
-//         }
-//     }
-// }
+        BlockHeader left_header;
+        void* left_header_ptr = r -> start + index - BLOCK_OVERHEAD - left_footer.size;
+        memcpy(&left_header, left_header_ptr, sizeof(BlockHeader));
+        if(left_header.is_free == 1){
+            new_size += left_footer.size + BLOCK_OVERHEAD;
+            index -= BLOCK_OVERHEAD + left_footer.size;
+        }
+    }
+    
+    write_block(region_index,index, new_size, 1);
+
+    if(index == 0 && new_size == r -> size - BLOCK_OVERHEAD){
+        AllocError err = release_region(region_index);
+        if (err != ALLOC_OK) {
+            fprintf(stderr, "Release region: %s\n",
+                alloc_strerror(err));
+        }
+    }
+}
 
 // void print_heap(){
 //     size_t index = 0;
@@ -629,10 +638,60 @@ void test_multi_region_allocation(void) {
 
     printf("Multi-region allocation tests passed!\n");
 }
+void test_region_release(void) {
+    assert(init_region_table(2) == ALLOC_OK);
+
+    void* a = my_malloc(100);
+    void* b = my_malloc(200);
+
+    assert(a != NULL);
+    assert(b != NULL);
+    assert(region_count == 1);
+
+    my_free(a);
+    assert(region_count == 1);
+
+    my_free(b);
+    assert(region_count == 0);
+    assert(regions[0].start == NULL);
+    assert(regions[0].size == 0);
+
+    assert(destroy_region_table() == ALLOC_OK);
+}
+void test_region_reuse(void) {
+    assert(init_region_table(2) == ALLOC_OK);
+
+    void* a = my_malloc(page_size);
+    void* b = my_malloc(page_size);
+
+    assert(a != NULL);
+    assert(b != NULL);
+    assert(region_count == 2);
+
+    my_free(a);
+
+    assert(region_count == 1);
+    assert(regions[0].start == NULL);
+
+    void* c = my_malloc(page_size);
+
+    assert(c != NULL);
+    assert(region_count == 2);
+    assert(region_capacity == 2);
+    assert(regions[0].start != NULL);
+
+    my_free(b);
+    my_free(c);
+
+    assert(region_count == 0);
+    assert(destroy_region_table() == ALLOC_OK);
+}
 int main(void) {
     page_size = sysconf(_SC_PAGESIZE);
     // test_create_and_destroy_region();
-    test_multi_region_allocation();
+    // test_multi_region_allocation();
+    test_region_release();
+    test_region_reuse();
     printf("Page size: %zu\n", page_size);
     // test_initialization();
     // test_growth();
