@@ -686,12 +686,186 @@ void test_region_reuse(void) {
     assert(region_count == 0);
     assert(destroy_region_table() == ALLOC_OK);
 }
+AllocError validate_region(size_t region_index) {
+    assert(regions != NULL);
+    assert(region_index < region_capacity);
+    assert(page_size > 0);
+
+    Region* r = &regions[region_index];
+
+    unsigned char* region_start = r->start;
+    size_t region_size = r->size;
+
+    if (region_start == NULL || region_size == 0) {
+        assert(region_size == 0 && region_start == NULL);
+        return ALLOC_ERR_REGION_INACTIVE;
+    }
+
+    // Region-level invariants
+    assert(region_size % page_size == 0);
+    assert(region_size % ALIGNMENT == 0);
+    assert((uintptr_t)region_start % page_size == 0);
+    assert((uintptr_t)region_start % ALIGNMENT == 0);
+
+    size_t total_payload_size = 0;
+    size_t block_count = 0;
+    size_t offset = 0;
+    int previous_free = 0;
+
+    while (offset < region_size) {
+
+        // Validate before reading metadata
+        assert(region_size - offset >=
+               BLOCK_OVERHEAD + ALIGNMENT);
+
+        assert(offset % ALIGNMENT == 0);
+
+        BlockHeader b;
+        memcpy(&b, region_start + offset, sizeof(BlockHeader));
+
+        // Header invariants
+        assert(b.region_index == region_index);
+        assert(b.size >= ALIGNMENT);
+        assert(b.size % ALIGNMENT == 0);
+        assert(b.is_free == 0 || b.is_free == 1);
+
+        assert(b.size <= region_size - offset - BLOCK_OVERHEAD);
+
+        // Payload alignment
+        assert((uintptr_t)(region_start + offset + HEADER_SIZE)
+               % ALIGNMENT == 0);
+
+        // No adjacent free blocks
+        assert(!previous_free || !b.is_free);
+
+        // Footer consistency
+        Footer f;
+        memcpy(&f,
+               region_start + offset + HEADER_SIZE + b.size,
+               sizeof(Footer));
+
+        assert(b.size == f.size);
+
+        previous_free = b.is_free;
+        ++block_count;
+        total_payload_size += b.size;
+
+        offset += BLOCK_OVERHEAD + b.size;
+    }
+
+    // Complete region coverage
+    assert(offset == region_size);
+
+    assert(BLOCK_OVERHEAD * block_count +
+           total_payload_size == region_size);
+
+    return ALLOC_OK;
+}
+
+AllocError validate_heap(void) {
+
+    // Phase 1: Validate region table
+
+    if (regions == NULL || region_capacity == 0) {
+        assert(regions == NULL &&
+               region_capacity == 0 &&
+               region_count == 0);
+
+        return ALLOC_OK;
+    }
+
+    assert(page_size > 0);
+    assert(region_count <= region_capacity);
+    assert(region_capacity <= SIZE_MAX / sizeof(Region));
+
+    size_t active_count = 0;
+
+    for (size_t i = 0; i < region_capacity; ++i) {
+
+        Region* r = &regions[i];
+
+        assert((r->start == NULL) == (r->size == 0));
+
+        if (r->start == NULL)
+            continue;
+
+        ++active_count;
+
+        uintptr_t start = (uintptr_t)r->start;
+
+        assert(start % page_size == 0);
+        assert(start % ALIGNMENT == 0);
+
+        assert(r->size % page_size == 0);
+        assert(r->size % ALIGNMENT == 0);
+        assert(r->size >= BLOCK_OVERHEAD + ALIGNMENT);
+
+        // Ensure calculating the end address cannot overflow
+        assert(r->size <= UINTPTR_MAX - start);
+    }
+
+    assert(active_count == region_count);
+
+
+    // Phase 2: Detect overlapping regions
+
+    for (size_t i = 0; i < region_capacity; ++i) {
+
+        if (regions[i].start == NULL)
+            continue;
+
+        uintptr_t start1 = (uintptr_t)regions[i].start;
+        uintptr_t end1 = start1 + regions[i].size;
+
+        for (size_t j = i + 1; j < region_capacity; ++j) {
+
+            if (regions[j].start == NULL)
+                continue;
+
+            uintptr_t start2 = (uintptr_t)regions[j].start;
+            uintptr_t end2 = start2 + regions[j].size;
+
+            assert(end1 <= start2 || end2 <= start1);
+        }
+    }
+
+
+    // Phase 3: Validate individual regions
+
+    for (size_t i = 0; i < region_capacity; ++i) {
+
+        if (regions[i].start == NULL)
+            continue;
+
+        AllocError err = validate_region(i);
+
+        if (err != ALLOC_OK)
+            return err;
+    }
+
+    return ALLOC_OK;
+}
 int main(void) {
     page_size = sysconf(_SC_PAGESIZE);
     // test_create_and_destroy_region();
     // test_multi_region_allocation();
-    test_region_release();
-    test_region_reuse();
+    // test_region_release();
+    // test_region_reuse();
+    init_region_table(256);
+    size_t index;
+    create_region(4096, &index);
+    void* a = my_malloc(200);
+    void* b = my_malloc(18);
+    void* c = my_malloc(22);
+    validate_region(index);
+    validate_heap();
+    my_free(a);
+    my_free(b);
+    validate_region(index);
+    validate_heap();
+    my_free(c);
+    validate_region(index);
+    validate_heap();
     printf("Page size: %zu\n", page_size);
     // test_initialization();
     // test_growth();
